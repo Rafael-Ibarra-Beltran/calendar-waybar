@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Módulo de fecha y hora para Waybar, en español sin depender del locale del sistema.
+
+Waybar lo ejecuta de forma continua (exec sin interval) y lee una línea JSON cada vez que
+cambia el texto. El tooltip es el mes actual; el clic abre calendar-popup.
+Con --once imprime una línea y termina.
+"""
+
+import calendar
+import datetime
+import json
+import os
+import sys
+import time
+
+DAYS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
+MONTHS = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+          "septiembre", "octubre", "noviembre", "diciembre")
+
+
+def month_markup(today):
+    """El mes de today como tabla de texto (marcado Pango), con la semana en lunes."""
+    title = f"{MONTHS[today.month - 1].capitalize()} {today.year}"
+    lines = [f"<b>{title.center(20).rstrip()}</b>",
+             "<span color='#88C0D0'>lu ma mi ju vi sá do</span>"]
+    for week in calendar.Calendar().monthdayscalendar(today.year, today.month):
+        cells = (f"<b><u>{d:2}</u></b>" if d == today.day else f"{d:2}" if d else "  "
+                 for d in week)
+        lines.append(" ".join(cells))
+    return "<tt>" + "\n".join(lines) + "</tt>"
+
+
+def waybar_json(now):
+    text = f"{DAYS[now.weekday()]} {now.day} {MONTHS[now.month - 1][:3]}  {now:%H:%M}"
+    return json.dumps({"text": text, "tooltip": month_markup(now.date())}, ensure_ascii=False)
+
+
+def main(argv):
+    last = None
+    while True:
+        time.tzset()  # por si cambió la zona horaria del sistema
+        line = waybar_json(datetime.datetime.now())
+        if line != last:
+            try:
+                print(line, flush=True)
+            except BrokenPipeError:
+                # Waybar cerró la tubería (recarga o fin de sesión): salir sin ruido.
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+                return 0
+            last = line
+        if "--once" in argv:
+            return 0
+        # Cada segundo, y no hasta el próximo minuto, para que la hora no se quede
+        # atrasada al volver de una suspensión.
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

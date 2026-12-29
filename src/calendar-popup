@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Panel de calendario del módulo calendar-waybar.
+
+Waybar lo abre con on-click. Es una superficie layer-shell (GTK4 + gtk4-layer-shell)
+transparente que cubre el monitor del cursor; solo se ve la tarjeta, debajo de la barra
+y a la altura del clic. Los demás monitores reciben una superficie transparente igual,
+sin teclado. Se cierra con un clic fuera de la tarjeta, en cualquier monitor (también
+sobre el propio módulo), o con Esc.
+
+No usa Gtk.Calendar porque toma los nombres y el primer día de la semana del locale.
+"""
+
+import calendar
+import datetime
+import json
+import subprocess
+import sys
+import time
+from ctypes import CDLL
+
+try:
+    # gtk4-layer-shell tiene que cargarse antes que libwayland-client, es decir,
+    # antes de importar Gtk (ver linking.md de gtk4-layer-shell).
+    CDLL("libgtk4-layer-shell.so.0")
+except OSError:
+    sys.exit("calendar-popup: falta gtk4-layer-shell")
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+APP_ID = "io.github.RafaelIbarraBeltran.CalendarWaybar"
+GAP = 6          # px entre la barra y la tarjeta
+WIDTH = 330      # ancho fijo: la tarjeta se coloca una sola vez, al abrir
+WEEKS = 6        # filas fijas, para que la tarjeta no cambie de alto entre meses
+DAY = datetime.timedelta(days=1)
+WEEKDAYS = ("Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo")
+MONTHS = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+          "septiembre", "octubre", "noviembre", "diciembre")
+# Glifos nf-md-* de Nerd Fonts.
+PREV, NEXT = "\U000f0141", "\U000f0142"
+
+# Paleta Nord, la misma de la config de Waybar.
+CSS = """
+window.calendar-popup { background: transparent; }
+/* Una ventana vacía y 100 % transparente no llega a tener buffer y Hyprland no la
+   muestra, así que no recibiría clics: se le da un alfa imperceptible. */
+window.calendar-popup-catcher { background-color: rgba(0, 0, 0, 0.004); }
+.card {
+    background-color: #2E3440;
+    color: #ECEFF4;
+    border: 1px solid #4C566A;
+    border-radius: 10px;
+    padding: 12px 16px;
+}
+.card, .card button { font-family: "Noto Sans", "JetBrainsMono Nerd Font", sans-serif; }
+.card .time { font-weight: 300; font-size: 2.6em; }
+.card .title { font-weight: 600; font-size: 1.1em; }
+.card .dim { opacity: 0.7; }
+.card .weekday { color: #88C0D0; font-size: 0.85em; }
+.card .week { color: #D8DEE9; opacity: 0.55; font-size: 0.8em; }
+.card separator { background-color: #434C5E; margin: 6px 0; min-height: 1px; }
+.card button {
+    padding: 4px 10px;
+    min-width: 0;
+    min-height: 0;
+    color: #ECEFF4;
+    background-color: #3B4252;
+    background-image: none;
+    border: 1px solid #4C566A;
+    border-radius: 6px;
+    box-shadow: none;
+    outline: none;
+}
+.card button:hover { background-color: #434C5E; }
+.card button:active { background-color: #4C566A; }
+.card button.day {
+    padding: 5px 0;
+    font-weight: normal;
+    background-color: transparent;
+    border-color: transparent;
+}
+.card button.day.other { color: rgba(216, 222, 233, 0.4); }
+.card button.day:hover { background-color: #3B4252; }
+.card button.day.selected { background-color: #434C5E; border-color: #88C0D0; }
+.card button.day.today { background-color: #88C0D0; color: #2E3440; font-weight: bold; }
+.card button.day.today.selected { border-color: #ECEFF4; }
+"""
+
+
+def hyprctl(what):
+    try:
+        out = subprocess.run(["hyprctl", what, "-j"], capture_output=True, text=True,
+                             timeout=2).stdout
+        return json.loads(out)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def placement():
+    """Monitor bajo el cursor y dónde va la tarjeta, según Hyprland. None si no se sabe.
+
+    Devuelve (conector, x del cursor en el monitor, ancho, alto, reservado arriba,
+    reservado abajo, cursor en la mitad de abajo).
+    """
+    cur, mons = hyprctl("cursorpos"), hyprctl("monitors")
+    if not isinstance(cur, dict) or not isinstance(mons, list):
+        return None
+    for m in mons:
+        try:
+            scale = m.get("scale") or 1
+            w, h = m["width"] / scale, m["height"] / scale
+            if m["x"] <= cur["x"] < m["x"] + w and m["y"] <= cur["y"] < m["y"] + h:
+                left, top, right, bottom = m.get("reserved") or (0, 0, 0, 0)
+                return (m["name"], cur["x"] - m["x"], w, h, top, bottom,
+                        cur["y"] - m["y"] > h / 2)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def long_date(day):
+    return f"{WEEKDAYS[day.weekday()]}, {day.day} de {MONTHS[day.month - 1]} de {day.year}"
+
+
+def distance(day, today):
+    n = (day - today).days
+    if n in (-1, 0, 1):
+        return ("Ayer", "Hoy", "Mañana")[n + 1]
+    return f"En {n} días" if n > 0 else f"Hace {-n} días"
+
+
+def add_months(day, n):
+    """El mismo día n meses después, o el último del mes si no existe (31 ene → 28 feb)."""
+    year, month = divmod(day.year * 12 + day.month - 1 + n, 12)
+    return datetime.date(year, month + 1, min(day.day, calendar.monthrange(year, month + 1)[1]))
+
+
+def grid_start(day):
+    """El lunes con el que empieza la cuadrícula del mes de day."""
+    first = day.replace(day=1)
+    return first - DAY * first.weekday()
+
+
+def label(text="", *classes, xalign=0.0, **props):
+    return Gtk.Label(label=text, xalign=xalign, css_classes=list(classes), **props)
+
+
+def button(text, action, *classes):
+    # Sin foco: el teclado lo maneja on_key, y así no queda un borde de foco al abrir.
+    b = Gtk.Button(label=text, css_classes=list(classes), can_focus=False)
+    b.connect("clicked", lambda *_: action())
+    return b
+
+
+class Popup(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.win = None
+        self.today = self.selected = datetime.date.today()
+
+    def do_activate(self):
+        if self.win is not None:
+            # Otro clic en el módulo con el panel abierto: se cierra, como en Plasma.
+            self.quit()
+            return
+
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        # Por encima de ~/.config/gtk-4.0/gtk.css: un tema puesto ahí taparía los colores
+        # de los días.
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+        win = self.win = Gtk.Window(application=self, css_classes=["calendar-popup"])
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "calendar-popup")
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                     LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, edge, True)
+
+        card = self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                                   css_classes=["card"])
+        card.set_size_request(WIDTH, -1)
+        self.build(card)
+        win.set_child(card)
+        self.render()
+        self.tick()
+
+        place = placement()
+        if place is None:
+            # Sin datos de Hyprland: arriba a la derecha, sin tapar la barra.
+            card.set_halign(Gtk.Align.END)
+            card.set_valign(Gtk.Align.START)
+            card.set_margin_end(GAP)
+            card.set_margin_top(GAP)
+        else:
+            name, x, width, height, top, bottom, lower_half = place
+            monitors = Gdk.Display.get_default().get_monitors()
+            for i in range(monitors.get_n_items()):
+                if monitors.get_item(i).get_connector() == name:
+                    LayerShell.set_monitor(win, monitors.get_item(i))
+                else:
+                    self.add_catcher(monitors.get_item(i))
+            # Cubre también la barra, para que un clic en ella cierre el panel.
+            LayerShell.set_exclusive_zone(win, -1)
+            card_w = card.measure(Gtk.Orientation.HORIZONTAL, -1)[1]
+            card.set_halign(Gtk.Align.START)
+            card.set_margin_start(int(max(GAP, min(x - card_w / 2, width - card_w - GAP))))
+            if lower_half:  # barra abajo: la tarjeta va encima
+                card.set_valign(Gtk.Align.END)
+                card.set_margin_bottom(int(bottom + GAP))
+            else:
+                card.set_valign(Gtk.Align.START)
+                card.set_margin_top(int(top + GAP))
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", self.on_press)
+        win.add_controller(click)
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        win.add_controller(keys)
+        scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL
+                                           | Gtk.EventControllerScrollFlags.DISCRETE)
+        scroll.connect("scroll", self.on_scroll)
+        card.add_controller(scroll)
+
+        GLib.timeout_add_seconds(1, self.tick)
+        win.present()
+
+    def build(self, card):
+        """Crea los widgets una sola vez; render() y tick() ponen los datos."""
+        self.clock = label("", "time")
+        self.date = label()
+        card.append(self.clock)
+        card.append(self.date)
+        card.append(Gtk.Separator())
+
+        head = Gtk.Box(spacing=6)
+        self.title = label("", "title", hexpand=True)
+        head.append(self.title)
+        head.append(button("Hoy", lambda: self.select(self.today)))
+        head.append(button(PREV, lambda: self.move_months(-1)))
+        head.append(button(NEXT, lambda: self.move_months(1)))
+        card.append(head)
+
+        grid = Gtk.Grid(column_homogeneous=True, column_spacing=2, row_spacing=2,
+                        margin_top=4)
+        for col, name in enumerate(("sem", "lu", "ma", "mi", "ju", "vi", "sá", "do")):
+            grid.attach(label(name, "weekday" if col else "week", xalign=0.5), col, 0, 1, 1)
+        self.weeks = [label("", "week", xalign=0.5) for _ in range(WEEKS)]
+        for row, week in enumerate(self.weeks):
+            grid.attach(week, 0, row + 1, 1, 1)
+        self.days = []
+        for i in range(WEEKS * 7):
+            b = button("", lambda i=i: self.select(grid_start(self.selected) + DAY * i), "day")
+            self.days.append(b)
+            grid.attach(b, i % 7 + 1, i // 7 + 1, 1, 1)
+        card.append(grid)
+        card.append(Gtk.Separator())
+
+        self.detail = label()
+        self.detail_extra = label("", "dim")
+        card.append(self.detail)
+        card.append(self.detail_extra)
+
+    def add_catcher(self, monitor):
+        """Superficie transparente en otro monitor: un clic en él también cierra el panel."""
+        catcher = Gtk.Window(application=self, css_classes=["calendar-popup-catcher"])
+        LayerShell.init_for_window(catcher)
+        LayerShell.set_namespace(catcher, LayerShell.get_namespace(self.win))
+        LayerShell.set_layer(catcher, LayerShell.Layer.OVERLAY)
+        LayerShell.set_keyboard_mode(catcher, LayerShell.KeyboardMode.NONE)
+        LayerShell.set_monitor(catcher, monitor)
+        LayerShell.set_exclusive_zone(catcher, -1)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                     LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(catcher, edge, True)
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda *_: self.quit())
+        catcher.add_controller(click)
+        catcher.present()
+
+    def on_press(self, gesture, n_press, x, y):
+        target = self.win.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if target is None or not (target == self.card or target.is_ancestor(self.card)):
+            self.quit()
+
+    def on_key(self, controller, keyval, keycode, state):
+        moves = {Gdk.KEY_Left: -1, Gdk.KEY_Right: 1, Gdk.KEY_Up: -7, Gdk.KEY_Down: 7}
+        if keyval == Gdk.KEY_Escape:
+            self.quit()
+        elif keyval in moves:
+            self.select(self.selected + DAY * moves[keyval])
+        elif keyval == Gdk.KEY_Page_Up:
+            self.move_months(-1)
+        elif keyval == Gdk.KEY_Page_Down:
+            self.move_months(1)
+        elif keyval == Gdk.KEY_Home:
+            self.select(self.today)
+        else:
+            return False
+        return True
+
+    def on_scroll(self, controller, dx, dy):
+        if dy:
+            self.move_months(1 if dy > 0 else -1)
+        return True
+
+    def move_months(self, n):
+        self.select(add_months(self.selected, n))
+
+    def select(self, day):
+        """Selecciona un día y muestra su mes."""
+        self.selected = day
+        self.render()
+
+    def tick(self):
+        """Pone la hora y, si el panel sigue abierto a medianoche, pasa al día nuevo."""
+        time.tzset()
+        now = datetime.datetime.now()
+        self.clock.set_text(f"{now:%H:%M}")
+        self.date.set_text(long_date(now.date()))
+        if now.date() != self.today:
+            if self.selected == self.today:
+                self.selected = now.date()
+            self.today = now.date()
+            self.render()
+        return GLib.SOURCE_CONTINUE
+
+    def render(self):
+        sel = self.selected
+        self.title.set_text(f"{MONTHS[sel.month - 1].capitalize()} {sel.year}")
+        start = grid_start(sel)
+        for row, week in enumerate(self.weeks):
+            week.set_text(str((start + DAY * 7 * row).isocalendar().week))
+        for i, b in enumerate(self.days):
+            day = start + DAY * i
+            b.set_label(str(day.day))
+            b.set_css_classes(["day"] + [name for name, on in (
+                ("other", day.month != sel.month),
+                ("today", day == self.today),
+                ("selected", day == sel)) if on])
+        self.detail.set_text(long_date(sel))
+        self.detail_extra.set_text(f"{distance(sel, self.today)} · semana "
+                                   f"{sel.isocalendar().week} · día {sel:%-j} del año")
+
+
+if __name__ == "__main__":
+    sys.exit(Popup().run(None))

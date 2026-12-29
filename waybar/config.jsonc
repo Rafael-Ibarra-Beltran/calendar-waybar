@@ -1,0 +1,9 @@
+// En "modules-right", sustituye "clock" por "custom/calendar" y añade este bloque.
+"custom/calendar": {
+    "exec": "~/.local/share/calendar-waybar/calendar-waybar",
+    "return-type": "json",
+    "restart-interval": 10,
+    "exec-on-event": false,
+    "on-click": "~/.local/share/calendar-waybar/calendar-popup",
+    "tooltip": true
+}
